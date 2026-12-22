@@ -1,3 +1,4 @@
+use ratatui_image::picker::ProtocolType;
 use crate::state::App;
 use ratatui::{
     layout::{Constraint, Direction, Layout},
@@ -46,7 +47,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
     // Check if we have loaded ANY images
     if !app.emote_images.is_empty() {
-        // Render Sixel Images
+        // Render emote images
         let outer_block = Block::default().borders(Borders::ALL).title(format!(
             "Emotes (Click) [{}] ({})",
             app.emote_images.len(),
@@ -151,4 +152,58 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         chunks[2].x + app.input.visual_cursor() as u16 + 1,
         chunks[2].y + 1,
     );
+}
+
+/// The emote image mode to start in, from `$TMUX` and `$TERM`. Ctrl+P changes it.
+///
+/// Sixel, except inside tmux, which shows placeholder text instead of Sixel
+/// images unless it was set up for them. Half blocks are ordinary characters.
+/// `$TERM` is checked too because a terminal window opened from tmux inherits
+/// `$TMUX` without being inside it.
+pub fn default_image_protocol(tmux: Option<&str>, term: Option<&str>) -> ProtocolType {
+    let from_tmux = tmux.is_some_and(|v| !v.is_empty());
+    let term = term.unwrap_or("");
+    if from_tmux && (term.starts_with("tmux") || term.starts_with("screen")) {
+        ProtocolType::Halfblocks
+    } else {
+        ProtocolType::Sixel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TMUX: Option<&str> = Some("/tmp/tmux-1000/default,14297,2");
+
+    #[test]
+    fn half_blocks_only_inside_tmux() {
+        for term in ["screen-256color", "tmux-256color"] {
+            assert_eq!(default_image_protocol(TMUX, Some(term)), ProtocolType::Halfblocks);
+        }
+        assert_eq!(default_image_protocol(None, Some("xterm-ghostty")), ProtocolType::Sixel);
+        // A new terminal window started from a tmux pane.
+        assert_eq!(default_image_protocol(TMUX, Some("xterm-ghostty")), ProtocolType::Sixel);
+        // GNU screen, not tmux.
+        assert_eq!(default_image_protocol(None, Some("screen-256color")), ProtocolType::Sixel);
+        assert_eq!(default_image_protocol(Some(""), Some("screen")), ProtocolType::Sixel);
+    }
+
+    #[test]
+    fn tmux_emotes_are_drawn_with_plain_characters() {
+        let area = ratatui::layout::Rect::new(0, 0, 3, 2);
+        let red = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(28, 28, image::Rgb([255, 0, 0])));
+        let mut picker = ratatui_image::picker::Picker::new((8, 12));
+        picker.protocol_type = default_image_protocol(TMUX, Some("screen-256color"));
+        let emote = picker.new_protocol(red, area, ratatui_image::Resize::Fit(None)).unwrap();
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(3, 2)).unwrap();
+        terminal
+            .draw(|f| f.render_widget(ratatui_image::Image::new(emote.as_ref()), area))
+            .unwrap();
+        let cells = terminal.backend().buffer().content();
+        assert!(cells.iter().all(|c| c.symbol().chars().count() == 1 && !c.symbol().contains('\x1b')));
+        assert!(cells.iter().any(|c| c.fg == ratatui::style::Color::Rgb(255, 0, 0)));
+    }
 }

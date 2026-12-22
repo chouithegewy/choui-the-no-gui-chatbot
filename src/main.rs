@@ -26,7 +26,7 @@ use choui_the_no_gui_chatbot::{
         authenticate_via_device_flow, get_user_id, get_user_login, load_token_cache, refresh_token,
         save_token_cache, send_chat_message, subscribe_to_chat_messages, validate_token,
     },
-    ui::ui,
+    ui::{default_image_protocol, ui},
     ws::{connect_eventsub_ws, connect_irc_ws},
 };
 
@@ -253,10 +253,13 @@ async fn run_bot(
 
     let mut app = App::new(config.clone(), bot_login);
 
-    // Use automatic detection for font size, but default to Sixel as requested
+    // Use automatic detection for font size; the image mode depends on the terminal
     let mut picker = ratatui_image::picker::Picker::from_termios()
         .unwrap_or(ratatui_image::picker::Picker::new((8, 12)));
-    picker.protocol_type = ratatui_image::picker::ProtocolType::Sixel;
+    picker.protocol_type = default_image_protocol(
+        std::env::var("TMUX").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    );
     app.protocol_name = format!("{:?}", picker.protocol_type);
     app.picker = Some(picker.clone());
 
