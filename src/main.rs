@@ -16,6 +16,11 @@ use tui_input::backend::crossterm::EventHandler;
 use choui_the_no_gui_chatbot::{
     ai::ask_ai,
     config::Config,
+    overlay::run_overlay,
+    overlay_model::{
+        is_overlay_event, overlay_enabled, supervise_overlay, OverlayPosition,
+        OVERLAY_MAX_RESTARTS,
+    },
     state::{App, AppEvent},
     twitch::{
         authenticate_via_device_flow, get_user_id, get_user_login, load_token_cache, refresh_token,
@@ -26,56 +31,97 @@ use choui_the_no_gui_chatbot::{
 };
 
 mod audio;
-mod gui;
-
-use std::sync::{Arc, Mutex};
 
 fn main() -> Result<()> {
-    // 1. Create Broadcast Channel
+    dotenv().ok();
+
+    // Chat and join events for the overlay.
     let (tx, _rx) = tokio::sync::broadcast::channel(100);
+    // Everything the terminal UI shows. Created here so the overlay can report
+    // its status into it.
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
 
-    // 2. Spawn Bot Thread
-    let tx_for_bot = tx.clone();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+    if overlay_enabled(std::env::var("OVERLAY").ok().as_deref()) {
+        start_overlay(tx.clone(), ui_tx.clone());
+    }
 
-        rt.block_on(async {
-            if let Err(e) = run_bot(tx_for_bot).await {
-                eprintln!("Bot Error: {}", e);
-            }
-        });
-    });
-
-    // 3. Run Iced GUI
-    use iced::window;
-    use iced::Application;
-
-    let settings = iced::Settings {
-        flags: Arc::new(Mutex::new(Some(tx.subscribe()))),
-        window: window::Settings {
-            transparent: true,
-            decorations: false, // Remove title bar for overlay look
-            level: window::Level::AlwaysOnTop,
-            size: iced::Size {
-                width: 400.0,
-                height: 600.0,
-            },
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    gui::Overlay::run(settings)?;
-
-    Ok(())
+    // The bot and terminal UI own the main thread: when they finish (Esc,
+    // Ctrl+C or an error), the process exits and takes the overlay with it.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_bot(tx, ui_tx, ui_rx))
 }
 
-async fn run_bot(broadcast_tx: tokio::sync::broadcast::Sender<AppEvent>) -> Result<()> {
+/// Seconds between overlay restarts.
+const OVERLAY_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Starts the overlay on its own thread and restarts it if it stops. Problems
+/// go to the terminal UI's chat box; nothing here stops chat.
+fn start_overlay(
+    events: tokio::sync::broadcast::Sender<AppEvent>,
+    ui: mpsc::UnboundedSender<AppEvent>,
+) {
+    // Startup problems are printed too: this runs before the terminal UI opens.
+    let report = |message: String| {
+        eprintln!("{message}");
+        let _ = ui.send(AppEvent::Error(message));
+    };
+
+    let position =
+        OverlayPosition::from_setting(std::env::var("OVERLAY_POSITION").ok().as_deref())
+            .unwrap_or_else(|msg| {
+                report(format!("Overlay: {msg}, using top-right"));
+                OverlayPosition::TopRight
+            });
+
+    if ["WAYLAND_DISPLAY", "DISPLAY"].iter().all(|v| std::env::var_os(v).is_none()) {
+        report("Overlay disabled: not a graphical session".to_string());
+        return;
+    }
+
+    let thread_ui = ui.clone();
+    let spawned = std::thread::Builder::new()
+        .name("overlay".into())
+        .spawn(move || {
+            supervise_overlay(
+                || run_overlay_once(&events, position),
+                |event| {
+                    let _ = thread_ui.send(event);
+                },
+                || std::thread::sleep(OVERLAY_RESTART_DELAY),
+                OVERLAY_MAX_RESTARTS,
+            );
+        });
+    if let Err(e) = spawned {
+        report(format!("Overlay disabled: {e}"));
+    }
+}
+
+/// Runs the overlay until it closes. A panic in the drawing libraries
+/// becomes an error with its message.
+fn run_overlay_once(
+    events: &tokio::sync::broadcast::Sender<AppEvent>,
+    position: OverlayPosition,
+) -> std::result::Result<(), String> {
+    let rx = events.subscribe();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_overlay(rx, position))) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(payload) => Err(payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "the overlay crashed".to_string())),
+    }
+}
+
+async fn run_bot(
+    broadcast_tx: tokio::sync::broadcast::Sender<AppEvent>,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    mut rx: mpsc::UnboundedReceiver<AppEvent>,
+) -> Result<()> {
     // env_logger::init(); // Disable logger output to stdout to avoid breaking TUI
-    dotenv().ok();
 
     println!("Twitch EventSub Chat Bot (Rust) starting...");
 
@@ -241,7 +287,6 @@ async fn run_bot(broadcast_tx: tokio::sync::broadcast::Sender<AppEvent>) -> Resu
     // Or try to load all in background.
 
     // Let's spawn the loader.
-    let (tx, mut rx) = mpsc::unbounded_channel();
 
     let tx_loader = tx.clone();
     tokio::spawn(async move {
@@ -337,8 +382,10 @@ async fn run_bot(broadcast_tx: tokio::sync::broadcast::Sender<AppEvent>) -> Resu
 
         tokio::select! {
            Some(evt) = rx.recv() => {
-               // Broadcast ALL events to Overlay
-               let _ = broadcast_tx.send(evt.clone());
+               // Forward only what the overlay shows (not the startup emote images).
+               if is_overlay_event(&evt) {
+                   let _ = broadcast_tx.send(evt.clone());
+               }
 
                should_render = true;
                match evt {
