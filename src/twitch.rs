@@ -1,17 +1,61 @@
-use crate::config::Config;
+use crate::config::{Config, SharedToken};
 use anyhow::{bail, Context, Result};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
+use std::future::Future;
 use std::io::Write;
 use std::path::Path;
+
+/// Sends a request with the current token. Twitch tokens last about four hours,
+/// so on a 401 this renews the token and tries once more.
+async fn send_authorized<F, Fut>(
+    request: RequestBuilder,
+    token: &SharedToken,
+    renew: F,
+) -> Result<Response>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let retry = request.try_clone().context("Request cannot be repeated")?;
+    let used = token.get()?;
+    let resp = request.bearer_auth(&used).send().await?;
+    if resp.status() != StatusCode::UNAUTHORIZED {
+        return Ok(resp);
+    }
+    renew(used).await.context("Twitch login expired")?;
+    Ok(retry.bearer_auth(token.get()?).send().await?)
+}
+
+/// Replaces an expired token (`stale`) with a new one, once even when several
+/// tasks find out at the same time.
+pub async fn renew_token(client: &Client, config: &Config, stale: String) -> Result<()> {
+    static RENEWING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = RENEWING.lock().await;
+
+    if config.oauth_token.get()? != stale {
+        return Ok(()); // another task renewed it while this one waited
+    }
+    let cached = load_token_cache()?;
+    if cached.access_token != stale {
+        // Another running copy of the bot renewed it.
+        config.oauth_token.set(cached.access_token);
+        return Ok(());
+    }
+    let refresh = cached
+        .refresh_token
+        .context("No refresh token saved, restart to log in again")?;
+    let new_token = refresh_token(client, config, &refresh).await?;
+    config.oauth_token.set(new_token.access_token.clone());
+    save_token_cache(&new_token)
+}
 
 pub async fn send_chat_message(message: &str, config: &Config) -> Result<()> {
     // Note: To send chat, we need 'user:write:chat' scope.
     // The device flow requested 'user:read:chat user:write:chat'.
 
-    let token = config.oauth_token.as_ref().context("Token not set")?;
     let broadcaster_id = config
         .channel_user_id
         .as_ref()
@@ -24,14 +68,14 @@ pub async fn send_chat_message(message: &str, config: &Config) -> Result<()> {
         "message": message
     });
 
-    let resp = client
+    let request = client
         .post("https://api.twitch.tv/helix/chat/messages")
-        .header("Authorization", format!("Bearer {}", token))
         .header("Client-Id", &config.client_id)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await?;
+        .json(&body);
+    let resp = send_authorized(request, &config.oauth_token, |stale| {
+        renew_token(&client, config, stale)
+    })
+    .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -43,7 +87,7 @@ pub async fn send_chat_message(message: &str, config: &Config) -> Result<()> {
 }
 
 pub async fn get_user_id(client: &Client, config: &Config, login: &str) -> Result<String> {
-    let token = config.oauth_token.as_ref().context("Token not set")?;
+    let token = config.oauth_token.get()?;
 
     let resp = client
         .get("https://api.twitch.tv/helix/users")
@@ -68,7 +112,7 @@ pub async fn get_user_id(client: &Client, config: &Config, login: &str) -> Resul
 }
 
 pub async fn get_user_login(client: &Client, config: &Config, id: &str) -> Result<String> {
-    let token = config.oauth_token.as_ref().context("Token not set")?;
+    let token = config.oauth_token.get()?;
 
     let resp = client
         .get("https://api.twitch.tv/helix/users")
@@ -179,8 +223,12 @@ pub async fn authenticate_via_device_flow(
 
 pub fn save_token_cache(token: &TokenResponse) -> Result<()> {
     let json = serde_json::to_string(token)?;
-    let mut file = std::fs::File::create(".token_cache.json")?;
+    // Refresh tokens work once, so a half-written file would mean logging in
+    // again: write a new file, then swap it in.
+    let mut file = std::fs::File::create(".token_cache.json.new")?;
     file.write_all(json.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(".token_cache.json.new", ".token_cache.json")?;
     Ok(())
 }
 
@@ -207,11 +255,14 @@ pub async fn refresh_token(
     config: &Config,
     refresh_token: &str,
 ) -> Result<TokenResponse> {
-    let params = [
+    let mut params = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
         ("client_id", config.client_id.as_str()),
     ];
+    if let Some(secret) = &config.client_secret {
+        params.push(("client_secret", secret));
+    }
 
     let resp = client
         .post("https://id.twitch.tv/oauth2/token")
@@ -233,8 +284,6 @@ pub async fn subscribe_to_chat_messages(
     session_id: &str,
     config: &Config,
 ) -> Result<()> {
-    let token = config.oauth_token.as_ref().context("Token not set")?;
-
     let body = json!({
         "type": "channel.chat.message",
         "version": "1",
@@ -248,13 +297,14 @@ pub async fn subscribe_to_chat_messages(
         }
     });
 
-    let resp = client
+    let request = client
         .post("https://api.twitch.tv/helix/eventsub/subscriptions")
-        .header("Authorization", format!("Bearer {}", token))
         .header("Client-Id", &config.client_id)
-        .json(&body)
-        .send()
-        .await?;
+        .json(&body);
+    let resp = send_authorized(request, &config.oauth_token, |stale| {
+        renew_token(client, config, stale)
+    })
+    .await?;
 
     if resp.status() != 202 {
         let status = resp.status();
@@ -288,7 +338,7 @@ pub async fn get_global_emotes(
     client: &Client,
     config: &Config,
 ) -> Result<std::collections::HashMap<String, String>> {
-    let token = config.oauth_token.as_ref().context("Token not set")?;
+    let token = config.oauth_token.get()?;
 
     let resp = client
         .get("https://api.twitch.tv/helix/chat/emotes/global")
@@ -322,4 +372,59 @@ pub async fn download_emote(client: &Client, url: &str) -> Result<Vec<u8>> {
     }
     let bytes = resp.bytes().await?;
     Ok(bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A web server that accepts only the token "new".
+    async fn server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let ok = String::from_utf8_lossy(&request).contains("Bearer new");
+                let status = if ok { "200 OK" } else { "401 Unauthorized" };
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn expired_token_is_renewed_and_the_request_repeated() {
+        let token = SharedToken::default();
+        token.set("old".into());
+        let copy = token.clone();
+        let resp = send_authorized(Client::new().get(server().await), &token, |stale| {
+            assert_eq!(stale, "old");
+            token.set("new".into());
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(copy.get().unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn failed_renewal_is_reported() {
+        let token = SharedToken::default();
+        token.set("old".into());
+        let result = send_authorized(Client::new().get(server().await), &token, |_| async {
+            bail!("no network")
+        })
+        .await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("no network"));
+    }
 }

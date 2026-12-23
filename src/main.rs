@@ -24,10 +24,10 @@ use choui_the_no_gui_chatbot::{
     state::{App, AppEvent},
     twitch::{
         authenticate_via_device_flow, get_user_id, get_user_login, load_token_cache, refresh_token,
-        save_token_cache, send_chat_message, subscribe_to_chat_messages, validate_token,
+        save_token_cache, send_chat_message, validate_token,
     },
     ui::{default_image_protocol, ui},
-    ws::{connect_eventsub_ws, connect_irc_ws},
+    ws::{run_eventsub, run_irc},
 };
 
 mod audio;
@@ -197,7 +197,7 @@ async fn run_bot(
         let token_resp = authenticate_via_device_flow(&client, &config).await?;
         token_resp.access_token
     };
-    config.oauth_token = Some(token);
+    config.oauth_token.set(token);
     println!("Authentication successful!");
 
     // Resolve bot_user_id if it's not a numeric ID
@@ -353,21 +353,9 @@ async fn run_bot(
 
     // Start Web Server -> REMOVED
 
-    let (session_id, _ws_handle) =
-        connect_eventsub_ws(client.clone(), config.clone(), tx.clone()).await?;
-
-    // Connect to IRC WebSocket (for Join/Part events)
-    let _irc_handle = connect_irc_ws(config.clone(), tx.clone()).await?;
-
-    // Subscribe
-    match subscribe_to_chat_messages(&client, &session_id, &config).await {
-        Ok(_) => {
-            let _ = tx.send(AppEvent::Info("Subscribed to chat".into()));
-        }
-        Err(e) => {
-            let _ = tx.send(AppEvent::Error(format!("Subscription failed: {}", e)));
-        }
-    }
+    // Both keep themselves connected and report into the chat box.
+    tokio::spawn(run_eventsub(client.clone(), config.clone(), tx.clone()));
+    tokio::spawn(run_irc(client.clone(), config.clone(), tx.clone()));
 
     let mut event_stream = crossterm::event::EventStream::new();
 
@@ -438,12 +426,13 @@ async fn run_bot(
                                     let user_clone = user.clone();
                                     let prompt_string = format!("User {}: {}", user_clone, prompt);
 
+                                    let err_tx = tx.clone();
                                     tokio::spawn(async move {
                                         match ask_ai(&prompt_string, &config_clone).await {
                                             Ok(reply) => {
                                                 let full_reply = format!("@{} {}", user_clone, reply);
                                                 if let Err(e) = send_chat_message(&full_reply, &config_clone).await {
-                                                     // log
+                                        let _ = err_tx.send(AppEvent::Error(format!("Bot reply not sent: {e:#}")));
                                                 }
                                             }
                                             Err(_) => {}
@@ -465,13 +454,14 @@ async fn run_bot(
                         // Generate AI Greeting
                         let config_clone = app.config.clone();
                         let user_clone = user.clone();
+                        let err_tx = tx.clone();
                         tokio::spawn(async move {
                             let prompt = format!("User {} just joined. Welcome them excitedly with a single short sentence. Do not ask any questions.", user_clone);
                              match ask_ai(&prompt, &config_clone).await {
                                 Ok(reply) => {
                                     let full_reply = format!("@{} {}", user_clone, reply);
-                                    if let Err(_e) = send_chat_message(&full_reply, &config_clone).await {
-                                         // log
+                                    if let Err(e) = send_chat_message(&full_reply, &config_clone).await {
+                                        let _ = err_tx.send(AppEvent::Error(format!("Bot reply not sent: {e:#}")));
                                     }
                                 }
                                 Err(_) => {}
@@ -548,10 +538,11 @@ async fn run_bot(
                                        let text_clone = text.clone();
                                        app.messages.push(format!("Me: {}", text));
                                        app.input.reset();
+                                       let err_tx = tx.clone();
 
                                        tokio::spawn(async move {
-                                          if let Err(_e) = send_chat_message(&text_clone, &config_clone).await {
-                                              // log error somehow? -> channel
+                                          if let Err(e) = send_chat_message(&text_clone, &config_clone).await {
+                                              let _ = err_tx.send(AppEvent::Error(format!("Message not sent: {e:#}")));
                                           }
                                        });
                                    }
