@@ -22,6 +22,7 @@ use choui_the_no_gui_chatbot::{
         OVERLAY_MAX_RESTARTS,
     },
     state::{App, AppEvent},
+    ping::{self, PingGate, Verdict},
     twitch::{
         authenticate_via_device_flow, get_user_id, get_user_login, load_token_cache, refresh_token,
         save_token_cache, send_chat_message, validate_token,
@@ -361,6 +362,7 @@ async fn run_bot(
 
     // Flag to control redraws
     let mut should_render = true;
+    let mut ping_gate = PingGate::default();
     let mut last_ai_reply = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(10))
         .unwrap();
@@ -373,12 +375,44 @@ async fn run_bot(
 
         tokio::select! {
            Some(evt) = rx.recv() => {
+               should_render = true;
+
+               // `!ping`, the puzzle and its answers stay out of the overlay, voice and AI.
+               if let AppEvent::ChatMessage { user, text } = &evt {
+                   let own = user.eq_ignore_ascii_case(&app.bot_login);
+                   let verdict = if own && ping::is_bot_notice(text) {
+                       Verdict::Handled { reply: None }
+                   } else {
+                       ping_gate.on_message(user, text, std::time::Instant::now())
+                   };
+                   let reply = match verdict {
+                       Verdict::Chat => None,
+                       Verdict::Handled { reply } => Some(reply),
+                       Verdict::Ping { message, reply } => {
+                           let _ = tx.send(AppEvent::Ping { user: user.clone(), message });
+                           Some(Some(reply))
+                       }
+                   };
+                   if let Some(reply) = reply {
+                       app.messages.push(format!("{user}: {text}"));
+                       if let Some(reply) = reply {
+                           let config = app.config.clone();
+                           let err_tx = tx.clone();
+                           tokio::spawn(async move {
+                               if let Err(e) = send_chat_message(&reply, &config).await {
+                                   let _ = err_tx.send(AppEvent::Error(format!("Ping reply not sent: {e:#}")));
+                               }
+                           });
+                       }
+                       continue;
+                   }
+               }
+
                // Forward only what the overlay shows (not the startup emote images).
                if is_overlay_event(&evt) {
                    let _ = broadcast_tx.send(evt.clone());
                }
 
-               should_render = true;
                match evt {
                    AppEvent::ChatMessage { user, text } => {
                        app.messages.push(format!("{}: {}", user, text));
@@ -472,6 +506,15 @@ async fn run_bot(
                             }
                         });
                     }
+                    AppEvent::Ping { user, message } => {
+                        app.messages.push(format!("🔔 PING from {user} {message}"));
+                        let err_tx = tx.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = audio::play_chime() {
+                                let _ = err_tx.send(AppEvent::Error(format!("Ping sound failed: {e}")));
+                            }
+                        });
+                    }
                     AppEvent::UserLeft(user) => {
                         app.messages.push(format!("<- {} left", user));
                     }
@@ -504,6 +547,12 @@ async fn run_bot(
                                KeyCode::F(1) => {
                                    let _ = tx.send(AppEvent::UserJoined("TestUser".to_string()));
                                    app.messages.push("Debug: Simulated User Join".to_string());
+                               }
+                               KeyCode::F(2) => {
+                                   let _ = tx.send(AppEvent::Ping {
+                                       user: "TestUser".to_string(),
+                                       message: "this is a test".to_string(),
+                                   });
                                }
                                KeyCode::Char('c') | KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                    app.exit = true;

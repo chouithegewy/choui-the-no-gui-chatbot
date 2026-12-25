@@ -5,6 +5,8 @@ use tui_input::Input;
 pub enum AppEvent {
     ChatMessage { user: String, text: String },
     UserJoined(String),
+    /// A viewer who proved they are human used `!ping`. The message may be empty.
+    Ping { user: String, message: String },
     UserLeft(String),
     Error(String),
     Info(String),

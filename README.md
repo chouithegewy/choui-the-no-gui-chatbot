@@ -11,3 +11,10 @@ I made this for me but others can use it too.
 Built with **Ratatui** (TUI), Tokio-tungstenite (WebSocket client), and Serde (JSON serialization), Choui-the-NOT-gui is designed to be fast, efficient, and customizable.
 
 First thing I ever vibecoded. Google Antigravity ftw. Made this in like a couple hours.
+
+## Chat commands
+
+- `!ping [message]`: get the streamer's attention with a chime and a highlighted line on the overlay. The first time, the bot asks a small word puzzle to check that you're human: type the answer in chat within 30 seconds. After that you can ping every 2 minutes.
+- `!bot <message>`: talk to the bot.
+
+In the terminal, F2 shows a test ping.

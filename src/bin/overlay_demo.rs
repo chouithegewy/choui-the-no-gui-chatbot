@@ -27,11 +27,12 @@ fn main() {
         chat("bob", "こんにちは 🎉"),
         chat("carl", &long[..300]),
         chat("dana", "gg"),
+        AppEvent::Ping { user: "amy".into(), message: "check your mic".into() },
     ];
 
     let (tx, rx) = tokio::sync::broadcast::channel(16);
     std::thread::spawn(move || {
-        // Twice through: 10 lines, more than the overlay keeps.
+        // Twice through: 12 lines, more than the overlay keeps.
         for event in script.iter().chain(script.iter()) {
             std::thread::sleep(Duration::from_secs(2));
             let _ = tx.send(event.clone());

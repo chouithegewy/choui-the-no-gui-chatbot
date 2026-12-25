@@ -62,3 +62,51 @@ pub fn play_sound(path: String) {
         sink.sleep_until_end();
     });
 }
+
+const CHIME_RATE: u32 = 48_000;
+
+/// Plays the `!ping` chime. It is made here rather than loaded from a file, so
+/// it can't go missing. Blocks until it has played.
+pub fn play_chime() -> Result<(), String> {
+    let (_stream, handle) = rodio::OutputStream::try_default().map_err(|e| e.to_string())?;
+    let sink = rodio::Sink::try_new(&handle).map_err(|e| e.to_string())?;
+    sink.append(rodio::buffer::SamplesBuffer::new(1, CHIME_RATE, chime()));
+    sink.sleep_until_end();
+    Ok(())
+}
+
+/// Two quick rising notes, played twice. Each fades in and out so it doesn't click.
+fn chime() -> Vec<f32> {
+    const NOTES: [f32; 4] = [880.0, 1318.5, 880.0, 1318.5];
+    const NOTE_SECONDS: f32 = 0.18;
+    const FADE_SECONDS: f32 = 0.01;
+    const VOLUME: f32 = 0.5;
+
+    let length = (NOTE_SECONDS * CHIME_RATE as f32) as usize;
+    NOTES
+        .iter()
+        .flat_map(|note| {
+            (0..length).map(move |i| {
+                let t = i as f32 / CHIME_RATE as f32;
+                let fade = (t.min(NOTE_SECONDS - t) / FADE_SECONDS).clamp(0.0, 1.0);
+                (t * note * std::f32::consts::TAU).sin() * fade * VOLUME
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chime_is_audible_short_and_not_clipped() {
+        let samples = chime();
+        let seconds = samples.len() as f32 / CHIME_RATE as f32;
+        assert!((0.3..2.0).contains(&seconds), "{seconds} s");
+        let peak = samples.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!((0.2..=0.9).contains(&peak), "peak {peak}");
+        // Starting or ending away from zero makes a click.
+        assert!(samples[0].abs() < 0.01 && samples[samples.len() - 1].abs() < 0.01);
+    }
+}

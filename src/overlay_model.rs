@@ -12,9 +12,11 @@ pub const MAX_TEXT_CHARS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayLine {
-    /// `None` for join lines.
+    /// `None` for join and ping lines.
     pub user: Option<String>,
     pub text: String,
+    /// A `!ping`, drawn highlighted.
+    pub ping: bool,
     pub arrived: Instant,
 }
 
@@ -28,15 +30,22 @@ impl ChatLog {
         Self::default()
     }
 
-    /// Adds a line for chat messages and joins; ignores every other event.
+    /// Adds a line for chat messages, joins and pings; ignores every other event.
     /// Returns whether a line was added.
     pub fn push(&mut self, event: &AppEvent, now: Instant) -> bool {
         let (user, text) = match event {
             AppEvent::ChatMessage { user, text } => (Some(user.clone()), truncate(text)),
             AppEvent::UserJoined(name) => (None, format!("→ {name} joined")),
+            AppEvent::Ping { user, message } if message.is_empty() => {
+                (None, format!("🔔 {user} pinged you!"))
+            }
+            AppEvent::Ping { user, message } => {
+                (None, truncate(&format!("🔔 {user} pinged you: {message}")))
+            }
             _ => return false,
         };
-        self.lines.push_back(OverlayLine { user, text, arrived: now });
+        let ping = matches!(event, AppEvent::Ping { .. });
+        self.lines.push_back(OverlayLine { user, text, ping, arrived: now });
         while self.lines.len() > MAX_LINES {
             self.lines.pop_front();
         }
@@ -105,7 +114,7 @@ pub fn overlay_enabled(value: Option<&str>) -> bool {
 /// Whether the overlay shows this event; everything else stays out of its channel
 /// (notably the ~259 emote images sent at startup).
 pub fn is_overlay_event(event: &AppEvent) -> bool {
-    matches!(event, AppEvent::ChatMessage { .. } | AppEvent::UserJoined(_))
+    matches!(event, AppEvent::ChatMessage { .. } | AppEvent::UserJoined(_) | AppEvent::Ping { .. })
 }
 
 /// How many times the overlay is restarted after it stops before giving up.
@@ -162,6 +171,22 @@ mod tests {
         assert!(log.push(&AppEvent::UserJoined("bob".into()), Instant::now()));
         let l = log.lines().next().unwrap();
         assert_eq!((l.user.as_deref(), l.text.as_str()), (None, "→ bob joined"));
+    }
+
+    #[test]
+    fn ping_becomes_highlighted_line() {
+        let ping = |message: &str| AppEvent::Ping { user: "amy".into(), message: message.into() };
+        let mut log = ChatLog::new();
+        for e in [ping("check your mic"), ping("")] {
+            assert!(is_overlay_event(&e));
+            log.push(&e, Instant::now());
+        }
+        log.push(&chat("amy", "hi"), Instant::now());
+        let lines: Vec<_> = log.lines().map(|l| (l.text.as_str(), l.ping)).collect();
+        assert_eq!(
+            lines,
+            [("🔔 amy pinged you: check your mic", true), ("🔔 amy pinged you!", true), ("hi", false)]
+        );
     }
 
     #[test]

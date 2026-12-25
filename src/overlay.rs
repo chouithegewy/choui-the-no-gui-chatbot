@@ -31,6 +31,7 @@ pub(crate) const WIDTH: u32 = 420;
 pub(crate) const HEIGHT: u32 = 320;
 pub(crate) const MARGIN: i32 = 20;
 const TEXT_SIZE: f32 = 18.0;
+const PING_BACKGROUND: Color = Color::from_rgb(1.0, 0.76, 0.03);
 const LINE_BACKGROUND: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.6);
 
 /// Username colors, all readable on the dark line background.
@@ -268,11 +269,16 @@ where
     }
     spans.push(span(line.text.as_str()));
 
+    let (text_color, background) = if line.ping {
+        (Color::BLACK, PING_BACKGROUND)
+    } else {
+        (Color::WHITE, LINE_BACKGROUND)
+    };
     container(rich_text(spans).size(TEXT_SIZE))
         .padding([4, 10])
-        .style(|_| container::Style {
-            text_color: Some(Color::WHITE),
-            background: Some(LINE_BACKGROUND.into()),
+        .style(move |_| container::Style {
+            text_color: Some(text_color),
+            background: Some(background.into()),
             border: Border::default().rounded(6),
             ..Default::default()
         })
@@ -335,6 +341,15 @@ mod tests {
             has_color_in_rows(&pixmap, name_color("amy"), HEIGHT - 60..HEIGHT),
             "the newest line's username is not drawn at the bottom of the box"
         );
+    }
+
+    #[test]
+    fn only_pings_are_highlighted() {
+        let mut log = ChatLog::new();
+        log.push(&AppEvent::ChatMessage { user: "bob".into(), text: "hi".into() }, Instant::now());
+        assert!(!has_color_in_rows(&render(&log), PING_BACKGROUND, 0..HEIGHT));
+        log.push(&AppEvent::Ping { user: "bob".into(), message: "hi".into() }, Instant::now());
+        assert!(has_color_in_rows(&render(&log), PING_BACKGROUND, 0..HEIGHT));
     }
 
     #[test]

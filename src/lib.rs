@@ -3,6 +3,7 @@ pub mod claude;
 pub mod config;
 pub mod overlay;
 pub mod overlay_model;
+pub mod ping;
 mod overlay_x11;
 pub mod state;
 pub mod twitch;
