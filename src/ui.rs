@@ -156,8 +156,9 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
 /// The emote image mode to start in, from `$TMUX` and `$TERM`. Ctrl+P changes it.
 ///
-/// Sixel, except inside tmux, which shows placeholder text instead of Sixel
-/// images unless it was set up for them. Half blocks are ordinary characters.
+/// Sixel, except in Ghostty and Kitty, which only have Kitty images, and inside
+/// tmux, which shows placeholder text instead of Sixel images unless it was set
+/// up for them. Half blocks are ordinary characters.
 /// `$TERM` is checked too because a terminal window opened from tmux inherits
 /// `$TMUX` without being inside it.
 pub fn default_image_protocol(tmux: Option<&str>, term: Option<&str>) -> ProtocolType {
@@ -165,6 +166,8 @@ pub fn default_image_protocol(tmux: Option<&str>, term: Option<&str>) -> Protoco
     let term = term.unwrap_or("");
     if from_tmux && (term.starts_with("tmux") || term.starts_with("screen")) {
         ProtocolType::Halfblocks
+    } else if matches!(term, "xterm-ghostty" | "xterm-kitty") {
+        ProtocolType::Kitty
     } else {
         ProtocolType::Sixel
     }
@@ -181,12 +184,20 @@ mod tests {
         for term in ["screen-256color", "tmux-256color"] {
             assert_eq!(default_image_protocol(TMUX, Some(term)), ProtocolType::Halfblocks);
         }
-        assert_eq!(default_image_protocol(None, Some("xterm-ghostty")), ProtocolType::Sixel);
+        assert_eq!(default_image_protocol(None, Some("foot")), ProtocolType::Sixel);
         // A new terminal window started from a tmux pane.
-        assert_eq!(default_image_protocol(TMUX, Some("xterm-ghostty")), ProtocolType::Sixel);
+        assert_eq!(default_image_protocol(TMUX, Some("foot")), ProtocolType::Sixel);
         // GNU screen, not tmux.
         assert_eq!(default_image_protocol(None, Some("screen-256color")), ProtocolType::Sixel);
         assert_eq!(default_image_protocol(Some(""), Some("screen")), ProtocolType::Sixel);
+    }
+
+    #[test]
+    fn ghostty_and_kitty_use_kitty_images() {
+        for term in ["xterm-ghostty", "xterm-kitty"] {
+            assert_eq!(default_image_protocol(None, Some(term)), ProtocolType::Kitty);
+            assert_eq!(default_image_protocol(TMUX, Some(term)), ProtocolType::Kitty);
+        }
     }
 
     #[test]
