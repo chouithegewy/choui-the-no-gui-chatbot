@@ -33,3 +33,10 @@ iced_tiny_skia = "0.14"
 tiny-skia = "0.11"
 wayland-client = "0.31"
 x11rb = { version = "0.13", features = ["randr", "shape"] }
+# native-tls, not the default rustls feature: that adds rustls's aws-lc-rs backend next to
+# the ring backend the WebSockets use, and rustls then panics picking a default.
+anthropic = { version = "0.3", default-features = false, features = ["native-tls"] }
+
+[dev-dependencies]
+anthropic = { version = "0.3", default-features = false, features = ["native-tls", "test-util"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }

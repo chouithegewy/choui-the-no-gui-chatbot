@@ -340,6 +340,14 @@ fn parse_irc_user(line: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The chat WebSockets build their TLS config from rustls's process-wide
+    /// default crypto provider, which panics when more than one provider
+    /// (`ring` and `aws-lc-rs`) is compiled in.
+    #[test]
+    fn websocket_tls_config_builds() {
+        let _ = rustls::ClientConfig::builder();
+    }
+
     const FAST: Timing = Timing {
         silence: Duration::from_millis(300),
         retry_min: Duration::from_millis(10),

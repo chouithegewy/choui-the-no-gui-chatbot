@@ -435,7 +435,9 @@ async fn run_bot(
                                         let _ = err_tx.send(AppEvent::Error(format!("Bot reply not sent: {e:#}")));
                                                 }
                                             }
-                                            Err(_) => {}
+                                            Err(e) => {
+                                                let _ = err_tx.send(AppEvent::Error(format!("AI reply failed: {e}")));
+                                            }
                                         }
                                     });
                                 }
@@ -464,7 +466,9 @@ async fn run_bot(
                                         let _ = err_tx.send(AppEvent::Error(format!("Bot reply not sent: {e:#}")));
                                     }
                                 }
-                                Err(_) => {}
+                                Err(e) => {
+                                    let _ = err_tx.send(AppEvent::Error(format!("AI reply failed: {e}")));
+                                }
                             }
                         });
                     }

@@ -8,6 +8,7 @@ pub async fn ask_ai(prompt: &str, config: &Config) -> Result<String> {
     match config.llm_provider {
         LlmProvider::Gemini => ask_gemini(prompt, config).await,
         LlmProvider::Ollama => ask_ollama(prompt, config).await,
+        LlmProvider::Claude => crate::claude::ask_claude(prompt, SYSTEM_PROMPT, config).await,
     }
 }
 

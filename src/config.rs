@@ -2,10 +2,22 @@ use anyhow::{Context, Result};
 use std::env;
 use std::sync::{Arc, RwLock};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmProvider {
     Gemini,
     Ollama,
+    Claude,
+}
+
+impl LlmProvider {
+    /// Reads `LLM_PROVIDER`: `claude`/`anthropic`, `ollama`, anything else Gemini.
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "claude" | "anthropic" => Self::Claude,
+            "ollama" => Self::Ollama,
+            _ => Self::Gemini, // the default
+        }
+    }
 }
 
 /// The Twitch access token. Clones share one value, so a renewed token reaches
@@ -41,18 +53,12 @@ pub struct Config {
     pub gemini_model: String,
     pub ollama_model: String,
     pub ollama_host: String,
+    pub claude_model: String,
 }
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let llm_provider = match env::var("LLM_PROVIDER")
-            .unwrap_or_default()
-            .to_lowercase()
-            .as_str()
-        {
-            "ollama" => LlmProvider::Ollama,
-            _ => LlmProvider::Gemini, // Default to Gemini
-        };
+        let llm_provider = LlmProvider::from_setting(&env::var("LLM_PROVIDER").unwrap_or_default());
 
         Ok(Self {
             bot_user_id: env::var("BOT_USER_ID").context("BOT_USER_ID not set")?,
@@ -75,6 +81,25 @@ impl Config {
             ollama_host: env::var("OLLAMA_HOST")
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| "http://localhost:11434".to_string()),
+            claude_model: env::var("CLAUDE_MODEL")
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "claude-opus-5-5".to_string()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_parsing() {
+        assert_eq!(LlmProvider::from_setting("claude"), LlmProvider::Claude);
+        assert_eq!(LlmProvider::from_setting(" Anthropic "), LlmProvider::Claude);
+        assert_eq!(LlmProvider::from_setting("OLLAMA"), LlmProvider::Ollama);
+        assert_eq!(LlmProvider::from_setting(""), LlmProvider::Gemini);
+        assert_eq!(LlmProvider::from_setting("gemini"), LlmProvider::Gemini);
     }
 }

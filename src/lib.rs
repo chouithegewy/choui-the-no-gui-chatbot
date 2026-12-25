@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod claude;
 pub mod config;
 pub mod overlay;
 pub mod overlay_model;
