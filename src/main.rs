@@ -15,6 +15,7 @@ use tui_input::backend::crossterm::EventHandler;
 
 use choui_the_no_gui_chatbot::{
     ai::ask_ai,
+    command::Command,
     config::Config,
     overlay::run_overlay,
     overlay_model::{
@@ -24,8 +25,8 @@ use choui_the_no_gui_chatbot::{
     state::{App, AppEvent},
     ping::{self, PingGate, Verdict},
     twitch::{
-        authenticate_via_device_flow, get_user_id, get_user_login, load_token_cache, refresh_token,
-        save_token_cache, send_chat_message, validate_token,
+        authenticate_via_device_flow, check_login, get_user_id, get_user_login, load_token_cache,
+        refresh_token, save_token_cache, send_chat_message, set_game, set_title, LoginStatus,
     },
     ui::{default_image_protocol, ui},
     ws::{run_eventsub, run_irc},
@@ -117,6 +118,21 @@ fn run_overlay_once(
     }
 }
 
+/// Runs a command from the input box. The result goes to the chat box.
+async fn run_command(command: Command, config: &Config) -> AppEvent {
+    match command {
+        Command::SetTitle(title) => match set_title(&title, config).await {
+            Ok(()) => AppEvent::Info(format!("Stream title is now: {title}")),
+            Err(e) => AppEvent::Error(format!("Title not changed: {e:#}")),
+        },
+        Command::SetGame(name) => match set_game(&name, config).await {
+            Ok(game) => AppEvent::Info(format!("Stream category is now: {game}")),
+            Err(e) => AppEvent::Error(format!("Category not changed: {e:#}")),
+        },
+        Command::Usage(usage) => AppEvent::Info(format!("Usage: {usage}")),
+    }
+}
+
 async fn run_bot(
     broadcast_tx: tokio::sync::broadcast::Sender<AppEvent>,
     tx: mpsc::UnboundedSender<AppEvent>,
@@ -174,23 +190,36 @@ async fn run_bot(
     let token = 'auth: {
         if let Ok(cached) = load_token_cache() {
             println!("Found cached token. Validating...");
-            if validate_token(&client, &cached.access_token)
+            let mut status = check_login(&client, &cached.access_token)
                 .await
-                .unwrap_or(false)
-            {
+                .unwrap_or(LoginStatus::Expired);
+            if status == LoginStatus::Good {
                 println!("Token is valid!");
                 break 'auth cached.access_token;
             }
 
-            println!("Token expired or invalid.");
-            if let Some(rt) = cached.refresh_token {
-                println!("Attempting refresh...");
-                if let Ok(new_token) = refresh_token(&client, &config, &rt).await {
-                    println!("Refresh successful!");
-                    let _ = save_token_cache(&new_token);
-                    break 'auth new_token.access_token;
+            if status == LoginStatus::Expired {
+                println!("Token expired or invalid.");
+                if let Some(rt) = cached.refresh_token {
+                    println!("Attempting refresh...");
+                    if let Ok(new_token) = refresh_token(&client, &config, &rt).await {
+                        println!("Refresh successful!");
+                        let _ = save_token_cache(&new_token);
+                        // A renewed login has only the permissions of the old one.
+                        status = check_login(&client, &new_token.access_token)
+                            .await
+                            .unwrap_or(LoginStatus::Good);
+                        if status != LoginStatus::MissingPermissions {
+                            break 'auth new_token.access_token;
+                        }
+                    } else {
+                        println!("Refresh failed.");
+                    }
                 }
-                println!("Refresh failed.");
+            }
+            if status == LoginStatus::MissingPermissions {
+                println!("Choui needs a new permission: changing the stream title and category.");
+                println!("Please log in once more, with the bot's account.");
             }
         }
 
@@ -586,7 +615,17 @@ async fn run_bot(
                                }
                                KeyCode::Enter => {
                                    let text: String = app.input.value().into();
-                                   if !text.trim().is_empty() {
+                                   if let Some(command) = Command::parse(&text) {
+                                       // Usage help leaves the text there to finish.
+                                       if !matches!(command, Command::Usage(_)) {
+                                           app.input.reset();
+                                       }
+                                       let config = app.config.clone();
+                                       let tx = tx.clone();
+                                       tokio::spawn(async move {
+                                           let _ = tx.send(run_command(command, &config).await);
+                                       });
+                                   } else if !text.trim().is_empty() {
                                        let config_clone = app.config.clone();
                                        let text_clone = text.clone();
                                        app.messages.push(format!("Me: {}", text));

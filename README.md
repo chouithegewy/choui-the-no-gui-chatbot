@@ -17,4 +17,13 @@ First thing I ever vibecoded. Google Antigravity ftw. Made this in like a couple
 - `!ping [message]`: get the streamer's attention with a chime and a highlighted line on the overlay. The first time, the bot asks a small word puzzle to check that you're human: type the answer in chat within 30 seconds. After that you can ping every 2 minutes.
 - `!bot <message>`: talk to the bot.
 
-In the terminal, F2 shows a test ping.
+## Terminal commands
+
+Type these in Choui's input box. They are not sent to chat, and viewers can't use them.
+
+- `/title <new title>`: change the stream title.
+- `/game <category>`: change the stream category, for example `/game Just Chatting`.
+
+Both need Choui to be logged in as the channel's own account, not a separate bot account.
+
+F2 shows a test ping.

@@ -8,6 +8,13 @@ use std::future::Future;
 use std::io::Write;
 use std::path::Path;
 
+const HELIX: &str = "https://api.twitch.tv/helix";
+const AUTH: &str = "https://id.twitch.tv/oauth2";
+
+/// What Choui asks permission for: reading chat, sending chat, and changing the
+/// stream's title and category.
+const SCOPES: &str = "user:read:chat user:write:chat channel:manage:broadcast";
+
 /// Sends a request with the current token. Twitch tokens last about four hours,
 /// so on a 401 this renews the token and tries once more.
 async fn send_authorized<F, Fut>(
@@ -54,7 +61,7 @@ pub async fn renew_token(client: &Client, config: &Config, stale: String) -> Res
 
 pub async fn send_chat_message(message: &str, config: &Config) -> Result<()> {
     // Note: To send chat, we need 'user:write:chat' scope.
-    // The device flow requested 'user:read:chat user:write:chat'.
+    // The device flow requested it, see SCOPES.
 
     let broadcaster_id = config
         .channel_user_id
@@ -84,6 +91,102 @@ pub async fn send_chat_message(message: &str, config: &Config) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Changes the stream title.
+pub async fn set_title(title: &str, config: &Config) -> Result<()> {
+    set_title_at(HELIX, title, config).await
+}
+
+async fn set_title_at(api: &str, title: &str, config: &Config) -> Result<()> {
+    update_channel(api, json!({ "title": title }), config).await
+}
+
+/// Changes the stream category to the one called `name`. Returns its full name.
+pub async fn set_game(name: &str, config: &Config) -> Result<String> {
+    set_game_at(HELIX, name, config).await
+}
+
+async fn set_game_at(api: &str, name: &str, config: &Config) -> Result<String> {
+    let client = Client::new();
+    let request = client
+        .get(format!("{api}/search/categories"))
+        .query(&[("query", name), ("first", "100")])
+        .header("Client-Id", &config.client_id);
+    let resp = send_authorized(request, &config.oauth_token, |stale| {
+        renew_token(&client, config, stale)
+    })
+    .await?;
+    if !resp.status().is_success() {
+        bail!("{}", refusal(resp).await);
+    }
+
+    let found: Categories = resp.json().await?;
+    let category = pick_category(name, found.data)?;
+    update_channel(api, json!({ "game_id": category.id }), config).await?;
+    Ok(category.name)
+}
+
+#[derive(Debug, Deserialize)]
+struct Categories {
+    data: Vec<Category>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Category {
+    id: String,
+    name: String,
+}
+
+/// The category called `name`, or the only one found. Anything less clear is an
+/// error with suggestions, so a live stream never lands in the wrong category.
+fn pick_category(name: &str, mut found: Vec<Category>) -> Result<Category> {
+    let wanted = name.to_lowercase();
+    if let Some(exact) = found.iter().position(|c| c.name.to_lowercase() == wanted) {
+        return Ok(found.swap_remove(exact));
+    }
+    if found.len() > 1 {
+        let names: Vec<_> = found.iter().take(5).map(|c| c.name.as_str()).collect();
+        bail!("no category is called \"{name}\". Did you mean: {}?", names.join(", "));
+    }
+    found.pop().with_context(|| format!("Twitch has no category like \"{name}\""))
+}
+
+async fn update_channel(api: &str, change: serde_json::Value, config: &Config) -> Result<()> {
+    let channel_id = config
+        .channel_user_id
+        .as_ref()
+        .context("Channel ID not set")?;
+    if *channel_id != config.bot_user_id {
+        bail!("Twitch only lets the channel's own account do this, and Choui uses a separate bot account");
+    }
+
+    let client = Client::new();
+    let request = client
+        .patch(format!("{api}/channels"))
+        .query(&[("broadcaster_id", channel_id)])
+        .header("Client-Id", &config.client_id)
+        .json(&change);
+    let resp = send_authorized(request, &config.oauth_token, |stale| {
+        renew_token(&client, config, stale)
+    })
+    .await?;
+    if !resp.status().is_success() {
+        bail!("{}", refusal(resp).await);
+    }
+    Ok(())
+}
+
+/// Why Twitch refused a request: its own message if it gave one.
+async fn refusal(resp: Response) -> String {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|json| json["message"].as_str().map(str::to_string))
+        .filter(|message| !message.is_empty())
+        .unwrap_or(body);
+    format!("Twitch said no ({status}): {message}")
 }
 
 pub async fn get_user_id(client: &Client, config: &Config, login: &str) -> Result<String> {
@@ -159,10 +262,8 @@ pub async fn authenticate_via_device_flow(
     client: &Client,
     config: &Config,
 ) -> Result<TokenResponse> {
-    let scopes = "user:read:chat user:write:chat"; // Required scopes
-
     // Step 1: Request Device Code
-    let params = [("client_id", config.client_id.as_str()), ("scopes", scopes)];
+    let params = [("client_id", config.client_id.as_str()), ("scopes", SCOPES)];
 
     let resp = client
         .post("https://id.twitch.tv/oauth2/device")
@@ -187,7 +288,7 @@ pub async fn authenticate_via_device_flow(
     let interval = std::time::Duration::from_secs(auth_req.interval + 1); // Respect interval
     let mut token_url_params = std::collections::HashMap::new();
     token_url_params.insert("client_id", config.client_id.clone());
-    token_url_params.insert("scopes", scopes.to_string());
+    token_url_params.insert("scopes", SCOPES.to_string());
     token_url_params.insert("device_code", auth_req.device_code.clone());
     token_url_params.insert(
         "grant_type",
@@ -241,13 +342,40 @@ pub fn load_token_cache() -> Result<TokenResponse> {
     Ok(token)
 }
 
-pub async fn validate_token(client: &Client, token: &str) -> Result<bool> {
+/// What a saved login is good for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginStatus {
+    Good,
+    /// Works, but was made before Choui asked for all of `SCOPES`. Renewing it
+    /// doesn't add them, only a new login does.
+    MissingPermissions,
+    Expired,
+}
+
+pub async fn check_login(client: &Client, token: &str) -> Result<LoginStatus> {
+    check_login_at(AUTH, client, token).await
+}
+
+async fn check_login_at(auth: &str, client: &Client, token: &str) -> Result<LoginStatus> {
     let resp = client
-        .get("https://id.twitch.tv/oauth2/validate")
+        .get(format!("{auth}/validate"))
         .header("Authorization", format!("OAuth {}", token))
         .send()
         .await?;
-    Ok(resp.status().is_success())
+    if !resp.status().is_success() {
+        return Ok(LoginStatus::Expired);
+    }
+
+    let login: Login = resp.json().await?;
+    let complete = SCOPES
+        .split(' ')
+        .all(|needed| login.scopes.iter().any(|scope| scope == needed));
+    Ok(if complete { LoginStatus::Good } else { LoginStatus::MissingPermissions })
+}
+
+#[derive(Debug, Deserialize)]
+struct Login {
+    scopes: Vec<String>,
 }
 
 pub async fn refresh_token(
@@ -377,6 +505,8 @@ pub async fn download_emote(client: &Client, url: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::LlmProvider;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A web server that accepts only the token "new".
@@ -426,5 +556,153 @@ mod tests {
         })
         .await;
         assert!(format!("{:#}", result.unwrap_err()).contains("no network"));
+    }
+
+    /// A web server that gives `replies` in order and records the requests.
+    async fn scripted_server(
+        replies: &[(&'static str, &'static str)],
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let replies = replies.to_vec();
+        tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let request = loop {
+                    let read = socket.read_buf(&mut bytes).await.unwrap();
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(": "))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .map_or(0, |(_, value)| value.parse().unwrap());
+                        body.len() >= length
+                    });
+                    if complete || read == 0 {
+                        break text;
+                    }
+                };
+                seen.lock().unwrap().push(request);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (url, requests)
+    }
+
+    /// A config whose bot account is the channel's own account.
+    fn streamer_config() -> Config {
+        let oauth_token = SharedToken::default();
+        oauth_token.set("token".into());
+        Config {
+            bot_user_id: "42".into(),
+            channel_user_id: Some("42".into()),
+            channel_name: Some("streamer".into()),
+            client_id: "client".into(),
+            client_secret: None,
+            oauth_token,
+            llm_provider: LlmProvider::Ollama,
+            gemini_api_key: None,
+            gemini_model: String::new(),
+            ollama_model: String::new(),
+            ollama_host: String::new(),
+            claude_model: String::new(),
+        }
+    }
+
+    fn body_of(request: &str) -> serde_json::Value {
+        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_title_updates_only_the_title_of_the_channel() {
+        let (url, requests) = scripted_server(&[("204 No Content", "")]).await;
+        set_title_at(&url, "Rust & chill", &streamer_config()).await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].starts_with("PATCH /channels?broadcaster_id=42 "), "{}", requests[0]);
+        assert_eq!(body_of(&requests[0]), json!({"title": "Rust & chill"}));
+    }
+
+    #[tokio::test]
+    async fn a_refused_title_gives_twitchs_reason() {
+        let (url, _) = scripted_server(&[(
+            "400 Bad Request",
+            r#"{"error":"Bad Request","status":400,"message":"Title is too long"}"#,
+        )])
+        .await;
+        let error = set_title_at(&url, "x", &streamer_config()).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("Title is too long"), "{error}");
+        assert!(!error.contains('{'), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_separate_bot_account_is_told_it_cannot_change_the_channel() {
+        let config = Config { bot_user_id: "7".into(), ..streamer_config() };
+        // Nothing listens here: it must stop before asking Twitch.
+        let error = set_title_at("http://127.0.0.1:1", "x", &config).await.unwrap_err();
+        assert!(error.to_string().contains("channel's own account"), "{error}");
+    }
+
+    const RUST_GAMES: &str = r#"{"data":[
+        {"id":"1","name":"Rust Console","box_art_url":""},
+        {"id":"2","name":"Rust","box_art_url":""}],"pagination":{}}"#;
+
+    #[tokio::test]
+    async fn set_game_uses_the_id_of_the_exact_name() {
+        let (url, requests) =
+            scripted_server(&[("200 OK", RUST_GAMES), ("204 No Content", "")]).await;
+        assert_eq!(set_game_at(&url, "rust", &streamer_config()).await.unwrap(), "Rust");
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].starts_with("GET /search/categories?query=rust&"), "{}", requests[0]);
+        assert!(requests[1].starts_with("PATCH /channels?broadcaster_id=42 "), "{}", requests[1]);
+        assert_eq!(body_of(&requests[1]), json!({"game_id": "2"}));
+    }
+
+    #[tokio::test]
+    async fn set_game_accepts_the_only_match() {
+        let only = r#"{"data":[{"id":"33214","name":"Fortnite","box_art_url":""}],"pagination":{}}"#;
+        let (url, requests) = scripted_server(&[("200 OK", only), ("204 No Content", "")]).await;
+        assert_eq!(set_game_at(&url, "fortn", &streamer_config()).await.unwrap(), "Fortnite");
+        assert_eq!(body_of(&requests.lock().unwrap()[1]), json!({"game_id": "33214"}));
+    }
+
+    #[tokio::test]
+    async fn an_unclear_game_suggests_names_and_changes_nothing() {
+        let (url, requests) = scripted_server(&[("200 OK", RUST_GAMES)]).await;
+        let error = set_game_at(&url, "rus", &streamer_config()).await.unwrap_err().to_string();
+        assert!(error.contains("Rust Console, Rust"), "{error}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_game_is_reported() {
+        let (url, _) = scripted_server(&[("200 OK", r#"{"data":[],"pagination":{}}"#)]).await;
+        let error = set_game_at(&url, "qqq", &streamer_config()).await.unwrap_err().to_string();
+        assert!(error.contains("qqq"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_login_needs_every_permission() {
+        let old = r#"{"client_id":"c","login":"l","user_id":"42","expires_in":9,
+            "scopes":["user:read:chat","user:write:chat"]}"#;
+        let new = r#"{"client_id":"c","login":"l","user_id":"42","expires_in":9,
+            "scopes":["channel:manage:broadcast","user:read:chat","user:write:chat"]}"#;
+        let expired = r#"{"status":401,"message":"invalid access token"}"#;
+        for (status, body, want) in [
+            ("200 OK", old, LoginStatus::MissingPermissions),
+            ("200 OK", new, LoginStatus::Good),
+            ("401 Unauthorized", expired, LoginStatus::Expired),
+        ] {
+            let (url, _) = scripted_server(&[(status, body)]).await;
+            assert_eq!(check_login_at(&url, &Client::new(), "token").await.unwrap(), want);
+        }
     }
 }
