@@ -8,6 +8,7 @@ use dotenv::dotenv;
 
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui_image::picker::Picker;
 
 use std::fs;
 use tokio::sync::mpsc;
@@ -28,7 +29,7 @@ use choui_the_no_gui_chatbot::{
         authenticate_via_device_flow, ban_user, check_login, get_user_id, get_user_login, load_token_cache,
         refresh_token, save_token_cache, send_chat_message, set_game, set_title, LoginStatus,
     },
-    ui::{default_image_protocol, ui},
+    ui::{encode_emote, redraw_emotes, ui},
     ws::{run_eventsub, run_irc},
 };
 
@@ -279,6 +280,9 @@ async fn run_bot(
 
     // --- TUI Setup ---
     enable_raw_mode()?;
+    // Asks the terminal, through tmux if need be, which images it can show and
+    // how big its characters are. Must finish before anything else reads input.
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
@@ -286,14 +290,7 @@ async fn run_bot(
 
     let mut app = App::new(config.clone(), bot_login);
 
-    // Use automatic detection for font size; the image mode depends on the terminal
-    let mut picker = ratatui_image::picker::Picker::from_termios()
-        .unwrap_or(ratatui_image::picker::Picker::new((8, 12)));
-    picker.protocol_type = default_image_protocol(
-        std::env::var("TMUX").ok().as_deref(),
-        std::env::var("TERM").ok().as_deref(),
-    );
-    app.protocol_name = format!("{:?}", picker.protocol_type);
+    app.protocol_name = format!("{:?}", picker.protocol_type());
     app.picker = Some(picker.clone());
 
     // Fetch Global Emotes (Async in background, but updating state needs care)
@@ -580,7 +577,7 @@ async fn run_bot(
                     AppEvent::EmoteImage(name, dyn_img) => {
                         // Create Protocol
                         if let Some(picker) = &mut app.picker {
-                             if let Ok(protocol) = picker.new_protocol(dyn_img.clone(), ratatui::layout::Rect::new(0,0,3,2), ratatui_image::Resize::Fit(None)) {
+                             if let Some(protocol) = encode_emote(picker, dyn_img.clone()) {
                                  // Store Name, Source Image, and Protocol
                                  app.emote_images.push((name, dyn_img, protocol));
                              }
@@ -616,32 +613,20 @@ async fn run_bot(
                                KeyCode::Char('c') | KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                    app.exit = true;
                                }
-                               // Cycle Protocol: Ctrl+P
+                               // Next image mode: Ctrl+P
                                KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                   if let Some(current_picker) = &app.picker {
-                                       let current_proto = current_picker.protocol_type;
-                                       let next_proto = match current_proto {
-                                           ratatui_image::picker::ProtocolType::Halfblocks => ratatui_image::picker::ProtocolType::Sixel,
-                                           ratatui_image::picker::ProtocolType::Sixel => ratatui_image::picker::ProtocolType::Kitty,
-                                           ratatui_image::picker::ProtocolType::Kitty => ratatui_image::picker::ProtocolType::Iterm2,
-                                           ratatui_image::picker::ProtocolType::Iterm2 => ratatui_image::picker::ProtocolType::Halfblocks,
-                                       };
-
-                                       // Create new picker
-                                       let mut new_picker = ratatui_image::picker::Picker::new((8, 12));
-                                       new_picker.protocol_type = next_proto;
-                                       app.protocol_name = format!("{:?}", next_proto);
-                                       app.picker = Some(new_picker.clone());
-
-                                       // Regenerate all protocols
-                                       let mut new_list = Vec::new();
-                                       for (name, dyn_img, _) in &app.emote_images {
-                                           if let Ok(protocol) = new_picker.new_protocol(dyn_img.clone(), ratatui::layout::Rect::new(0,0,3,2), ratatui_image::Resize::Fit(None)) {
-                                               new_list.push((name.clone(), dyn_img.clone(), protocol));
-                                           }
-                                       }
-                                       app.emote_images = new_list;
+                                   if let Some(mut picker) = app.picker.clone() {
+                                       picker.set_protocol_type(picker.protocol_type().next());
+                                       redraw_emotes(&mut app, picker);
                                    }
+                               }
+                               // Redraw: Ctrl+L. The terminal window holds the images, so
+                               // reattaching tmux in a new window leaves them blank.
+                               KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                   if let Some(picker) = app.picker.clone() {
+                                       redraw_emotes(&mut app, picker);
+                                   }
+                                   terminal.clear()?;
                                }
                                KeyCode::Enter => {
                                    let text: String = app.input.value().into();

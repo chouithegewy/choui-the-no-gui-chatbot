@@ -19,7 +19,7 @@ pub const HELP: &[&str] = &[
     "Viewers, in chat:",
     "  !ping [message]     get your attention",
     "  !bot <message>      talk to the bot",
-    "Keys: F1 test join, F2 test ping, Ctrl+P emote image mode, Esc quit",
+    "Keys: F1 test join, F2 test ping, Ctrl+L redraw, Ctrl+P emote image mode, Esc quit",
 ];
 
 impl Command {

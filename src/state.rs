@@ -333,7 +333,7 @@ pub struct App {
     pub emote_images: Vec<(
         String,
         image::DynamicImage,
-        Box<dyn ratatui_image::protocol::Protocol>,
+        ratatui_image::protocol::Protocol,
     )>,
     pub emote_scroll: usize,
     pub emote_area: ratatui::layout::Rect, // Store the actual rendered area

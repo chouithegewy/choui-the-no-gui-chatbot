@@ -1,4 +1,3 @@
-use ratatui_image::picker::ProtocolType;
 use crate::state::App;
 use ratatui::{
     layout::{Constraint, Direction, Layout},
@@ -7,6 +6,11 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph},
     Frame,
 };
+use ratatui_image::{picker::Picker, protocol::Protocol};
+
+/// Size of an emote in characters, about 28x28 pixels.
+const EMOTE_WIDTH: u16 = 3;
+const EMOTE_HEIGHT: u16 = 2;
 
 pub fn ui(f: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
@@ -16,7 +20,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
             Constraint::Length(12), // Taller as requested
             Constraint::Length(3),  // Input
         ])
-        .split(f.size());
+        .split(f.area());
 
     // Store layout for click detection
     app.emote_area = chunks[1];
@@ -58,9 +62,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         f.render_widget(outer_block, chunks[1]);
 
         // Grid Logic
-        // Natural size: 3x2 (approx 28x28px)
-        let img_width: u16 = 3;
-        let img_height: u16 = 2;
+        let img_width = EMOTE_WIDTH;
+        let img_height = EMOTE_HEIGHT;
 
         let inner_width = inner_area.width;
         let inner_height = inner_area.height;
@@ -100,7 +103,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
             let area = ratatui::layout::Rect::new(x_offset, y_offset, img_width, img_height);
 
-            let image_widget = ratatui_image::Image::new(protocol.as_ref());
+            let image_widget = ratatui_image::Image::new(protocol);
             f.render_widget(image_widget, area);
         }
 
@@ -148,70 +151,45 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     f.render_widget(input, chunks[2]);
 
     // Cursor
-    f.set_cursor(
+    f.set_cursor_position((
         chunks[2].x + app.input.visual_cursor() as u16 + 1,
         chunks[2].y + 1,
-    );
+    ));
 }
 
-/// The emote image mode to start in, from `$TMUX` and `$TERM`. Ctrl+P changes it.
-///
-/// Sixel, except in Ghostty and Kitty, which only have Kitty images, and inside
-/// tmux, which shows placeholder text instead of Sixel images unless it was set
-/// up for them. Half blocks are ordinary characters.
-/// `$TERM` is checked too because a terminal window opened from tmux inherits
-/// `$TMUX` without being inside it.
-pub fn default_image_protocol(tmux: Option<&str>, term: Option<&str>) -> ProtocolType {
-    let from_tmux = tmux.is_some_and(|v| !v.is_empty());
-    let term = term.unwrap_or("");
-    if from_tmux && (term.starts_with("tmux") || term.starts_with("screen")) {
-        ProtocolType::Halfblocks
-    } else if matches!(term, "xterm-ghostty" | "xterm-kitty") {
-        ProtocolType::Kitty
-    } else {
-        ProtocolType::Sixel
-    }
+/// Prepares an emote for the panel in the picker's image mode.
+pub fn encode_emote(picker: &Picker, emote: image::DynamicImage) -> Option<Protocol> {
+    let size = ratatui::layout::Size::new(EMOTE_WIDTH, EMOTE_HEIGHT);
+    picker.new_protocol(emote, size, ratatui_image::Resize::Fit(None)).ok()
+}
+
+/// Shows the emotes in this picker's mode, sending them to the terminal again.
+pub fn redraw_emotes(app: &mut App, picker: Picker) {
+    app.protocol_name = format!("{:?}", picker.protocol_type());
+    app.emote_images = std::mem::take(&mut app.emote_images)
+        .into_iter()
+        .filter_map(|(name, image, _)| {
+            let emote = encode_emote(&picker, image.clone())?;
+            Some((name, image, emote))
+        })
+        .collect();
+    app.picker = Some(picker);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TMUX: Option<&str> = Some("/tmp/tmux-1000/default,14297,2");
-
+    /// The mode for terminals without images.
     #[test]
-    fn half_blocks_only_inside_tmux() {
-        for term in ["screen-256color", "tmux-256color"] {
-            assert_eq!(default_image_protocol(TMUX, Some(term)), ProtocolType::Halfblocks);
-        }
-        assert_eq!(default_image_protocol(None, Some("foot")), ProtocolType::Sixel);
-        // A new terminal window started from a tmux pane.
-        assert_eq!(default_image_protocol(TMUX, Some("foot")), ProtocolType::Sixel);
-        // GNU screen, not tmux.
-        assert_eq!(default_image_protocol(None, Some("screen-256color")), ProtocolType::Sixel);
-        assert_eq!(default_image_protocol(Some(""), Some("screen")), ProtocolType::Sixel);
-    }
-
-    #[test]
-    fn ghostty_and_kitty_use_kitty_images() {
-        for term in ["xterm-ghostty", "xterm-kitty"] {
-            assert_eq!(default_image_protocol(None, Some(term)), ProtocolType::Kitty);
-            assert_eq!(default_image_protocol(TMUX, Some(term)), ProtocolType::Kitty);
-        }
-    }
-
-    #[test]
-    fn tmux_emotes_are_drawn_with_plain_characters() {
-        let area = ratatui::layout::Rect::new(0, 0, 3, 2);
+    fn half_block_emotes_are_plain_coloured_characters() {
         let red = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(28, 28, image::Rgb([255, 0, 0])));
-        let mut picker = ratatui_image::picker::Picker::new((8, 12));
-        picker.protocol_type = default_image_protocol(TMUX, Some("screen-256color"));
-        let emote = picker.new_protocol(red, area, ratatui_image::Resize::Fit(None)).unwrap();
+        let emote = encode_emote(&Picker::halfblocks(), red).unwrap();
 
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(3, 2)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(EMOTE_WIDTH, EMOTE_HEIGHT)).unwrap();
         terminal
-            .draw(|f| f.render_widget(ratatui_image::Image::new(emote.as_ref()), area))
+            .draw(|f| f.render_widget(ratatui_image::Image::new(&emote), f.area()))
             .unwrap();
         let cells = terminal.backend().buffer().content();
         assert!(cells.iter().all(|c| c.symbol().chars().count() == 1 && !c.symbol().contains('\x1b')));

@@ -32,4 +32,4 @@ Type these in Choui's input box. They are not sent to chat, and viewers can't us
 
 `/title` and `/game` need Choui to be logged in as the channel's own account, not a separate bot account.
 
-F2 shows a test ping.
+F2 shows a test ping. Ctrl+L redraws the screen: use it if the emotes are blank after you reattach tmux in a new terminal window.
