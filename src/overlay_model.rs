@@ -105,10 +105,7 @@ impl OverlayPosition {
 
 /// Reads `OVERLAY`. On unless set to off, 0, false or no.
 pub fn overlay_enabled(value: Option<&str>) -> bool {
-    !matches!(
-        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("off" | "0" | "false" | "no")
-    )
+    crate::config::is_on(value)
 }
 
 /// Whether the overlay shows this event; everything else stays out of its channel

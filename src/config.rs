@@ -20,6 +20,14 @@ impl LlmProvider {
     }
 }
 
+/// Reads an on/off setting. On unless set to off, 0, false or no.
+pub fn is_on(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("off" | "0" | "false" | "no")
+    )
+}
+
 /// The Twitch access token. Clones share one value, so a renewed token reaches
 /// every task that holds a copy of the config.
 #[derive(Clone, Debug, Default)]

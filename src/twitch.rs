@@ -11,9 +11,10 @@ use std::path::Path;
 const HELIX: &str = "https://api.twitch.tv/helix";
 const AUTH: &str = "https://id.twitch.tv/oauth2";
 
-/// What Choui asks permission for: reading chat, sending chat, and changing the
-/// stream's title and category.
-const SCOPES: &str = "user:read:chat user:write:chat channel:manage:broadcast";
+/// What Choui asks permission for: reading and sending chat, seeing who joins,
+/// changing the stream's title and category, and banning people who post links.
+const SCOPES: &str = "user:read:chat user:write:chat chat:read channel:manage:broadcast \
+                      moderator:manage:banned_users";
 
 /// Sends a request with the current token. Twitch tokens last about four hours,
 /// so on a 401 this renews the token and tries once more.
@@ -91,6 +92,37 @@ pub async fn send_chat_message(message: &str, config: &Config) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Bans a user from the channel for good, which also removes their messages.
+pub async fn ban_user(user_id: &str, reason: &str, config: &Config) -> Result<()> {
+    ban_user_at(HELIX, user_id, reason, config).await
+}
+
+async fn ban_user_at(api: &str, user_id: &str, reason: &str, config: &Config) -> Result<()> {
+    let channel_id = config
+        .channel_user_id
+        .as_ref()
+        .context("Channel ID not set")?;
+    let client = Client::new();
+    let request = client
+        .post(format!("{api}/moderation/bans"))
+        .query(&[("broadcaster_id", channel_id), ("moderator_id", &config.bot_user_id)])
+        .header("Client-Id", &config.client_id)
+        .json(&json!({ "data": { "user_id": user_id, "reason": reason } }));
+    let resp = send_authorized(request, &config.oauth_token, |stale| {
+        renew_token(&client, config, stale)
+    })
+    .await?;
+    if resp.status().is_success() {
+        return Ok(());
+    }
+    let refusal = refusal(resp).await;
+    // Two links in a row: the first ban already did it.
+    if refusal.contains("already banned") {
+        return Ok(());
+    }
+    bail!("{refusal}")
 }
 
 /// Changes the stream title.
@@ -651,6 +683,33 @@ mod tests {
         assert!(error.to_string().contains("channel's own account"), "{error}");
     }
 
+    #[tokio::test]
+    async fn a_ban_is_permanent_and_works_from_a_moderator_bot() {
+        let (url, requests) = scripted_server(&[("200 OK", r#"{"data":[]}"#)]).await;
+        let config = Config { bot_user_id: "7".into(), ..streamer_config() };
+        ban_user_at(&url, "99", "Posted a link", &config).await.unwrap();
+        let requests = requests.lock().unwrap();
+        let line = "POST /moderation/bans?broadcaster_id=42&moderator_id=7 ";
+        assert!(requests[0].starts_with(line), "{}", requests[0]);
+        // No duration: that would be a timeout.
+        assert_eq!(
+            body_of(&requests[0]),
+            json!({"data": {"user_id": "99", "reason": "Posted a link"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_existing_ban_counts_as_banned() {
+        for (body, banned) in [
+            (r#"{"status":400,"message":"The user specified in the user_id field is already banned."}"#, true),
+            (r#"{"status":400,"message":"The user specified in the user_id field may not be banned."}"#, false),
+        ] {
+            let (url, _) = scripted_server(&[("400 Bad Request", body)]).await;
+            let result = ban_user_at(&url, "99", "x", &streamer_config()).await;
+            assert_eq!(result.is_ok(), banned, "{body}");
+        }
+    }
+
     const RUST_GAMES: &str = r#"{"data":[
         {"id":"1","name":"Rust Console","box_art_url":""},
         {"id":"2","name":"Rust","box_art_url":""}],"pagination":{}}"#;
@@ -692,9 +751,10 @@ mod tests {
     #[tokio::test]
     async fn a_login_needs_every_permission() {
         let old = r#"{"client_id":"c","login":"l","user_id":"42","expires_in":9,
-            "scopes":["user:read:chat","user:write:chat"]}"#;
-        let new = r#"{"client_id":"c","login":"l","user_id":"42","expires_in":9,
             "scopes":["channel:manage:broadcast","user:read:chat","user:write:chat"]}"#;
+        let new = r#"{"client_id":"c","login":"l","user_id":"42","expires_in":9,
+            "scopes":["channel:manage:broadcast","chat:read","moderator:manage:banned_users",
+            "user:read:chat","user:write:chat"]}"#;
         let expired = r#"{"status":401,"message":"invalid access token"}"#;
         for (status, body, want) in [
             ("200 OK", old, LoginStatus::MissingPermissions),

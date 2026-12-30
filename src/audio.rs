@@ -3,6 +3,10 @@ use std::io::BufReader;
 use std::thread;
 
 pub fn play_sound(path: String) {
+    // The sound is optional, and an error here would print over the terminal UI.
+    if !std::path::Path::new(&path).exists() {
+        return;
+    }
     thread::spawn(move || {
         // rodio requires the OutputStream to stay alive while playing.
         // It plays on the thread it's created on (mostly), or at least the stream handle must be kept.

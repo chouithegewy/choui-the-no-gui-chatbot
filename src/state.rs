@@ -4,6 +4,8 @@ use tui_input::Input;
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     ChatMessage { user: String, text: String },
+    /// A chat message with a link in it, from someone who isn't a moderator.
+    LinkPosted { user: String, user_id: String, text: String },
     UserJoined(String),
     /// A viewer who proved they are human used `!ping`. The message may be empty.
     Ping { user: String, message: String },
@@ -353,5 +355,40 @@ impl App {
             protocol_name: "Unknown".to_string(),
             bot_login,
         }
+    }
+}
+
+/// Decides who gets a greeting in chat: everyone but the bot, once per run.
+/// Twitch reports people who come and go as joining each time.
+pub struct Greeter {
+    greeted: std::collections::HashSet<String>,
+}
+
+impl Greeter {
+    pub fn new(bot_login: &str) -> Self {
+        Self { greeted: [bot_login.to_lowercase()].into() }
+    }
+
+    /// True the first time `user` joins.
+    pub fn should_greet(&mut self, user: &str) -> bool {
+        self.greeted.insert(user.to_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod greeter_tests {
+    use super::*;
+
+    #[test]
+    fn everyone_is_greeted_once() {
+        let mut greeter = Greeter::new("Streamer");
+        assert!(greeter.should_greet("amy"));
+        assert!(greeter.should_greet("bob"));
+        assert!(!greeter.should_greet("amy"));
+    }
+
+    #[test]
+    fn the_bot_does_not_greet_itself() {
+        assert!(!Greeter::new("Streamer").should_greet("streamer"));
     }
 }

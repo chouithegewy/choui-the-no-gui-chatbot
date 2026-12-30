@@ -17,6 +17,11 @@ First thing I ever vibecoded. Google Antigravity ftw. Made this in like a couple
 - `!ping [message]`: get the streamer's attention with a chime and a highlighted line on the overlay. The first time, the bot asks a small word puzzle to check that you're human: type the answer in chat within 30 seconds. After that you can ping every 2 minutes.
 - `!bot <message>`: talk to the bot.
 
+## Automatic
+
+- **Greetings**: the bot welcomes everyone who joins, once each until Choui is closed.
+- **Link bans**: anyone who posts something that looks like a link is banned for good. The streamer and moderators are exempt. Choui shows every ban in its chat box; undo one with `/unban <name>` in Twitch chat. Set `BAN_LINKS=off` in `.env` to turn this off.
+
 ## Terminal commands
 
 Type these in Choui's input box. They are not sent to chat, and viewers can't use them.

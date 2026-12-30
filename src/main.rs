@@ -16,16 +16,16 @@ use tui_input::backend::crossterm::EventHandler;
 use choui_the_no_gui_chatbot::{
     ai::ask_ai,
     command::{Command, HELP},
-    config::Config,
+    config::{is_on, Config},
     overlay::run_overlay,
     overlay_model::{
         is_overlay_event, overlay_enabled, supervise_overlay, OverlayPosition,
         OVERLAY_MAX_RESTARTS,
     },
-    state::{App, AppEvent},
+    state::{App, AppEvent, Greeter},
     ping::{self, PingGate, Verdict},
     twitch::{
-        authenticate_via_device_flow, check_login, get_user_id, get_user_login, load_token_cache,
+        authenticate_via_device_flow, ban_user, check_login, get_user_id, get_user_login, load_token_cache,
         refresh_token, save_token_cache, send_chat_message, set_game, set_title, LoginStatus,
     },
     ui::{default_image_protocol, ui},
@@ -220,7 +220,8 @@ async fn run_bot(
                 }
             }
             if status == LoginStatus::MissingPermissions {
-                println!("Choui needs a new permission: changing the stream title and category.");
+                println!("Choui needs new permissions: seeing who joins, banning people who post links,");
+                println!("and changing the stream title and category.");
                 println!("Please log in once more, with the bot's account.");
             }
         }
@@ -394,6 +395,8 @@ async fn run_bot(
     // Flag to control redraws
     let mut should_render = true;
     let mut ping_gate = PingGate::default();
+    let mut greeter = Greeter::new(&app.bot_login);
+    let ban_links = is_on(std::env::var("BAN_LINKS").ok().as_deref());
     let mut last_ai_reply = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(10))
         .unwrap();
@@ -407,6 +410,26 @@ async fn run_bot(
         tokio::select! {
            Some(evt) = rx.recv() => {
                should_render = true;
+
+               // Links stay out of the overlay, voice and AI too. The bot's own are fine.
+               let evt = match evt {
+                   AppEvent::LinkPosted { user, user_id, text }
+                       if ban_links && !user.eq_ignore_ascii_case(&app.bot_login) =>
+                   {
+                       app.messages.push(format!("{user}: {text}"));
+                       let config = app.config.clone();
+                       let tx = tx.clone();
+                       tokio::spawn(async move {
+                           let _ = tx.send(match ban_user(&user_id, "Posted a link", &config).await {
+                               Ok(()) => AppEvent::Info(format!("Banned {user} for posting a link")),
+                               Err(e) => AppEvent::Error(format!("{user} posted a link but was not banned: {e:#}")),
+                           });
+                       });
+                       continue;
+                   }
+                   AppEvent::LinkPosted { user, text, .. } => AppEvent::ChatMessage { user, text },
+                   other => other,
+               };
 
                // `!ping`, the puzzle and its answers stay out of the overlay, voice and AI.
                if let AppEvent::ChatMessage { user, text } = &evt {
@@ -518,6 +541,9 @@ async fn run_bot(
                         std::thread::spawn(move || {
                             let _ = std::process::Command::new("espeak").arg(&join_msg).spawn();
                         });
+                        if !greeter.should_greet(&user) {
+                            continue;
+                        }
                         // Generate AI Greeting
                         let config_clone = app.config.clone();
                         let user_clone = user.clone();
@@ -546,6 +572,8 @@ async fn run_bot(
                             }
                         });
                     }
+                    // Became a ban or a ChatMessage above.
+                    AppEvent::LinkPosted { .. } => {}
                     AppEvent::UserLeft(user) => {
                         app.messages.push(format!("<- {} left", user));
                     }

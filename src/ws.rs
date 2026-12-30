@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::links::has_link;
 use crate::state::AppEvent;
 use crate::twitch::{renew_token, subscribe_to_chat_messages};
 use anyhow::{bail, Context, Result};
@@ -65,11 +66,58 @@ struct Metadata {
 #[derive(Debug, Deserialize)]
 struct ChatMessageContent {
     text: String,
+    fragments: Vec<Fragment>,
+}
+#[derive(Debug, Deserialize)]
+struct Fragment {
+    #[serde(rename = "type")]
+    kind: String,
+    text: String,
+}
+#[derive(Debug, Deserialize)]
+struct Badge {
+    set_id: String,
 }
 #[derive(Debug, Deserialize)]
 struct ChatMessageEvent {
+    broadcaster_user_id: String,
+    chatter_user_id: String,
     chatter_user_login: String,
+    badges: Vec<Badge>,
+    /// Badges from the other channel, for messages from a shared chat.
+    source_badges: Option<Vec<Badge>>,
     message: ChatMessageContent,
+}
+
+/// Badges of people who may post links.
+const TRUSTED_BADGES: &[&str] =
+    &["broadcaster", "moderator", "lead_moderator", "staff", "admin", "global_mod"];
+
+impl ChatMessageEvent {
+    fn into_event(self) -> AppEvent {
+        let (user, text) = (self.chatter_user_login, self.message.text);
+        let trusted = self.chatter_user_id == self.broadcaster_user_id
+            || self
+                .badges
+                .iter()
+                .chain(self.source_badges.iter().flatten())
+                .any(|badge| TRUSTED_BADGES.contains(&badge.set_id.as_str()));
+        // Emotes and Twitch's own GIFs are not something the viewer typed.
+        let typed: String = self
+            .message
+            .fragments
+            .iter()
+            .map(|f| match f.kind.as_str() {
+                "gif" | "emote" | "cheermote" => " ",
+                _ => f.text.as_str(),
+            })
+            .collect();
+        if !trusted && has_link(&typed) {
+            AppEvent::LinkPosted { user, user_id: self.chatter_user_id, text }
+        } else {
+            AppEvent::ChatMessage { user, text }
+        }
+    }
 }
 
 fn debug_log(line: &str) {
@@ -203,10 +251,7 @@ where
                 if let Some(event) = envelope.payload.get("event") {
                     match serde_json::from_value::<ChatMessageEvent>(event.clone()) {
                         Ok(chat) => {
-                            let _ = events.send(AppEvent::ChatMessage {
-                                user: chat.chatter_user_login,
-                                text: chat.message.text,
-                            });
+                            let _ = events.send(chat.into_event());
                         }
                         Err(e) => debug_log(&format!(
                             "Failed to parse ChatMessageEvent: {e} \nJSON: {event}"
@@ -396,8 +441,62 @@ mod tests {
     fn chat(text: &str) -> String {
         message(
             "notification",
-            serde_json::json!({"event": {"chatter_user_login": "u", "message": {"text": text}}}),
+            serde_json::json!({"event": {
+                "broadcaster_user_id": "42", "chatter_user_id": "99", "chatter_user_login": "u",
+                "badges": [], "source_badges": null,
+                "message": {"text": text, "fragments": [{"type": "text", "text": text}]},
+            }}),
         )
+    }
+
+    /// Whether this chat message would get its sender banned. `change` edits
+    /// the event of an ordinary viewer posting `text`.
+    fn is_bannable(text: &str, change: serde_json::Value) -> bool {
+        let envelope: serde_json::Value = serde_json::from_str(&chat(text)).unwrap();
+        let mut event = envelope["payload"]["event"].clone();
+        for (key, value) in change.as_object().unwrap() {
+            event[key] = value.clone();
+        }
+        let chat: ChatMessageEvent = serde_json::from_value(event).unwrap();
+        match chat.into_event() {
+            AppEvent::LinkPosted { user, user_id, text: got } => {
+                assert_eq!((user.as_str(), user_id.as_str(), got.as_str()), ("u", "99", text));
+                true
+            }
+            AppEvent::ChatMessage { .. } => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_viewers_links_are_bannable() {
+        use serde_json::json;
+        let badge = |set_id: &str| json!([{"set_id": set_id, "id": "1", "info": ""}]);
+        let link = "see example.com";
+        assert!(is_bannable(link, json!({})));
+        assert!(is_bannable(link, json!({"badges": badge("subscriber")})));
+        assert!(!is_bannable("hello", json!({})));
+        for role in ["broadcaster", "moderator", "lead_moderator", "staff"] {
+            assert!(!is_bannable(link, json!({"badges": badge(role)})), "{role}");
+            // Shared chat: a moderator of the other channel.
+            assert!(!is_bannable(link, json!({"source_badges": badge(role)})), "{role}");
+        }
+        // The streamer, even if Twitch leaves the badge out.
+        assert!(!is_bannable(link, json!({"broadcaster_user_id": "99"})));
+    }
+
+    #[test]
+    fn twitchs_own_gifs_and_emotes_are_not_links() {
+        use serde_json::json;
+        let text = "hi https://gif.example.com/a.gif";
+        let fragments = |kind: &str| {
+            json!({"message": {"text": text, "fragments": [
+                {"type": "text", "text": "hi "},
+                {"type": kind, "text": "https://gif.example.com/a.gif"},
+            ]}})
+        };
+        assert!(!is_bannable(text, fragments("gif")));
+        assert!(is_bannable(text, fragments("text")));
     }
 
     /// Runs the chat connection against `url` until `text` arrives. Returns

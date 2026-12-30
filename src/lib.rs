@@ -2,6 +2,7 @@ pub mod ai;
 pub mod claude;
 pub mod command;
 pub mod config;
+pub mod links;
 pub mod overlay;
 pub mod overlay_model;
 pub mod ping;
