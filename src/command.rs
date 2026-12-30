@@ -7,7 +7,20 @@ pub enum Command {
     SetGame(String),
     /// A command without its text: how to use it.
     Usage(&'static str),
+    Help,
 }
+
+/// What `/help` shows, one chat line each.
+pub const HELP: &[&str] = &[
+    "You, in this input box:",
+    "  /title <new title>  change the stream title",
+    "  /game <category>    change the stream category",
+    "  /help               show this list",
+    "Viewers, in chat:",
+    "  !ping [message]     get your attention",
+    "  !bot <message>      talk to the bot",
+    "Keys: F1 test join, F2 test ping, Ctrl+P emote image mode, Esc quit",
+];
 
 impl Command {
     /// `None` if `input` is an ordinary chat message.
@@ -20,6 +33,7 @@ impl Command {
             "/title" => Some(Self::SetTitle(text.into())),
             "/game" if text.is_empty() => Some(Self::Usage("/game <category name>")),
             "/game" => Some(Self::SetGame(text.into())),
+            "/help" | "/commands" => Some(Self::Help),
             _ => None,
         }
     }
@@ -45,6 +59,26 @@ mod tests {
     fn a_command_without_text_changes_nothing() {
         for input in ["/title", "/title   ", "/game"] {
             assert!(matches!(Command::parse(input), Some(Command::Usage(_))), "{input}");
+        }
+    }
+
+    #[test]
+    fn help_can_be_asked_for_by_either_name() {
+        for input in ["/help", "/commands", " /HELP "] {
+            assert_eq!(Command::parse(input), Some(Command::Help), "{input}");
+        }
+    }
+
+    #[test]
+    fn every_command_in_the_help_works() {
+        let listed: Vec<_> = HELP
+            .iter()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|word| word.starts_with('/'))
+            .collect();
+        assert_eq!(listed, ["/title", "/game", "/help"]);
+        for command in listed {
+            assert!(Command::parse(command).is_some(), "{command}");
         }
     }
 

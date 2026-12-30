@@ -23,7 +23,8 @@ Type these in Choui's input box. They are not sent to chat, and viewers can't us
 
 - `/title <new title>`: change the stream title.
 - `/game <category>`: change the stream category, for example `/game Just Chatting`.
+- `/help`: list all commands.
 
-Both need Choui to be logged in as the channel's own account, not a separate bot account.
+`/title` and `/game` need Choui to be logged in as the channel's own account, not a separate bot account.
 
 F2 shows a test ping.

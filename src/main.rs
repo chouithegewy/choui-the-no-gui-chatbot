@@ -15,7 +15,7 @@ use tui_input::backend::crossterm::EventHandler;
 
 use choui_the_no_gui_chatbot::{
     ai::ask_ai,
-    command::Command,
+    command::{Command, HELP},
     config::Config,
     overlay::run_overlay,
     overlay_model::{
@@ -119,8 +119,9 @@ fn run_overlay_once(
 }
 
 /// Runs a command from the input box. The result goes to the chat box.
-async fn run_command(command: Command, config: &Config) -> AppEvent {
-    match command {
+async fn run_command(command: Command, config: &Config) -> Vec<AppEvent> {
+    let result = match command {
+        Command::Help => return HELP.iter().map(|line| AppEvent::Info(line.to_string())).collect(),
         Command::SetTitle(title) => match set_title(&title, config).await {
             Ok(()) => AppEvent::Info(format!("Stream title is now: {title}")),
             Err(e) => AppEvent::Error(format!("Title not changed: {e:#}")),
@@ -130,7 +131,8 @@ async fn run_command(command: Command, config: &Config) -> AppEvent {
             Err(e) => AppEvent::Error(format!("Category not changed: {e:#}")),
         },
         Command::Usage(usage) => AppEvent::Info(format!("Usage: {usage}")),
-    }
+    };
+    vec![result]
 }
 
 async fn run_bot(
@@ -623,7 +625,9 @@ async fn run_bot(
                                        let config = app.config.clone();
                                        let tx = tx.clone();
                                        tokio::spawn(async move {
-                                           let _ = tx.send(run_command(command, &config).await);
+                                           for event in run_command(command, &config).await {
+                                               let _ = tx.send(event);
+                                           }
                                        });
                                    } else if !text.trim().is_empty() {
                                        let config_clone = app.config.clone();

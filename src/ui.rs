@@ -144,7 +144,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
     let input = Paragraph::new(app.input.value())
         .style(Style::default().fg(Color::Yellow))
-        .block(Block::default().borders(Borders::ALL).title("Input"));
+        .block(Block::default().borders(Borders::ALL).title("Input (/help lists commands)"));
     f.render_widget(input, chunks[2]);
 
     // Cursor
